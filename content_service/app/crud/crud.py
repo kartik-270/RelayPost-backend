@@ -390,16 +390,45 @@ def suggest_keywords(db: Session, text: str):
     return suggestions[:15]
 
 def suggest_links(db: Session, article_id: uuid.UUID):
-    # Find articles that share categories with the current one
+    # Prioritize published articles sharing the same category, then fill with recent published articles
     current_article = get_article(db, article_id)
     if not current_article:
         return []
-        
-    return db.query(models.Article)\
-             .filter(models.Article.id != article_id)\
-             .filter(models.Article.status == models.ArticleStatus.PUBLISHED)\
-             .order_by(models.Article.published_at.desc())\
-             .limit(5).all()
+
+    base_query = db.query(models.Article).filter(
+        models.Article.id != article_id,
+        models.Article.status == models.ArticleStatus.PUBLISHED,
+        models.Article.deleted_at == None,
+    )
+
+    results = []
+    seen_ids = set()
+
+    if current_article.category_id:
+        same_cat = (
+            base_query.filter(models.Article.category_id == current_article.category_id)
+            .order_by(models.Article.published_at.desc())
+            .limit(5)
+            .all()
+        )
+        for art in same_cat:
+            results.append(art)
+            seen_ids.add(art.id)
+
+    if len(results) < 8:
+        recent = (
+            base_query.order_by(models.Article.published_at.desc())
+            .limit(12)
+            .all()
+        )
+        for art in recent:
+            if art.id not in seen_ids:
+                results.append(art)
+                seen_ids.add(art.id)
+            if len(results) >= 8:
+                break
+
+    return results
 
 # --- Interactions (Likes, Views, Reflections) ---
 

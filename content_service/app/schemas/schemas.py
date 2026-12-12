@@ -149,6 +149,7 @@ class LinkSuggestion(BaseModel):
     id: UUID
     title: str
     slug: str
+    category_name: Optional[str] = None
     excerpt: Optional[str] = None
 
 # -- Interactions --
