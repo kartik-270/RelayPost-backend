@@ -42,6 +42,7 @@ if "@postgres:" in db_url:
 from sqlalchemy.orm import Session
 from app.core.database import SessionLocal
 from app.models import models
+from app.crud import crud
 from app.core.auth_deps import create_access_token
 
 class Envs:
@@ -350,8 +351,13 @@ def build_campaign_html(
 </body>
 </html>"""
 
-def get_eligible_users(db: Session, target_email: Optional[str] = None, limit: Optional[int] = None) -> List[models.User]:
-    """Retrieves active users eligible for the campaign (free tier or un-subscribed)."""
+def get_eligible_users(
+    db: Session,
+    target_email: Optional[str] = None,
+    exclude_emails: Optional[List[str]] = None,
+    limit: Optional[int] = None
+) -> List[models.User]:
+    """Retrieves active users eligible for the campaign (free tier or un-subscribed), excluding specified emails."""
     query = db.query(models.User).filter(
         models.User.is_active == True,
         models.User.is_deleted == False
@@ -367,10 +373,22 @@ def get_eligible_users(db: Session, target_email: Optional[str] = None, limit: O
             (models.Subscription.status.in_([models.SubscriptionStatus.CANCELLED, models.SubscriptionStatus.EXPIRED]))
         )
 
+    if exclude_emails:
+        clean_excludes = [e.strip().lower() for e in exclude_emails if e and e.strip()]
+        if clean_excludes:
+            query = query.filter(~models.User.email.in_(clean_excludes))
+
     if limit:
         query = query.limit(limit)
 
-    return query.all()
+    users = query.all()
+
+    # Extra safety net in case of database collation/casing differences
+    if exclude_emails:
+        clean_set = set(e.strip().lower() for e in exclude_emails if e and e.strip())
+        users = [u for u in users if u.email.lower() not in clean_set]
+
+    return users
 
 async def send_campaign_to_user(user: models.User, contribution_amount: int = 50, dry_run: bool = False) -> bool:
     """Generates direct checkout token and sends the invitation email."""
@@ -446,12 +464,20 @@ async def main():
     parser = argparse.ArgumentParser(description="Send RelayPost Plus Founding Member & Supporter campaign email.")
     parser.add_argument("--email", type=str, help="Target a specific email address (e.g. for testing).")
     parser.add_argument("--all", action="store_true", help="Send to all eligible free-tier users.")
+    parser.add_argument("--exclude-email", type=str, nargs="*", default=[], help="Exclude one or more email addresses from the campaign (space- or comma-separated).")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of emails to send.")
     parser.add_argument("--contribution-amount", type=int, default=50, help="Default one-time contribution amount in INR (default: 50).")
     parser.add_argument("--dry-run", action="store_true", help="Preview links and recipients without sending emails.")
     parser.add_argument("--stats", action="store_true", help="Display tracking statistics of campaign link clicks.")
 
     args = parser.parse_args()
+
+    # Ensure campaign_clicks table exists in database
+    try:
+        from app.core.database import engine
+        models.Base.metadata.create_all(bind=engine, tables=[models.CampaignClick.__table__])
+    except Exception:
+        pass
 
     db: Session = SessionLocal()
     try:
@@ -484,10 +510,23 @@ async def main():
         if not args.email and not args.all and not args.dry_run:
             print("Usage error: Please specify --email <address>, --all, --dry-run, or --stats.")
             print("Example for testing: python send_subscription_campaign.py --email admin@relaypost.me --dry-run")
+            print("Example to exclude: python send_subscription_campaign.py --all --exclude-email 285prince123@gmail.com")
             print("Example to view click stats: python send_subscription_campaign.py --stats")
             sys.exit(1)
 
-        users = get_eligible_users(db, target_email=args.email, limit=args.limit)
+        # Parse exclude emails (supports space-separated and comma-separated)
+        exclude_list = []
+        if args.exclude_email:
+            for item in args.exclude_email:
+                for part in item.split(","):
+                    clean = part.strip().lower()
+                    if clean and clean not in exclude_list:
+                        exclude_list.append(clean)
+
+        if exclude_list:
+            print(f"Excluding {len(exclude_list)} email(s): {', '.join(exclude_list)}")
+
+        users = get_eligible_users(db, target_email=args.email, exclude_emails=exclude_list, limit=args.limit)
         print(f"Found {len(users)} eligible user(s) for the campaign.")
 
         if not users:
