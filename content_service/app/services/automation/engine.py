@@ -242,6 +242,17 @@ class ArticleAutomationEngine:
             
             # 7. Notify Stakeholders
             await self.notify_stakeholders(db_article)
+
+            # 8. Auto-repurpose published article into pending social drafts (quota-capped)
+            if (
+                db_article.status == models.ArticleStatus.PUBLISHED
+                and os.getenv("GROWTH_AUTO_REPURPOSE", "true").lower() == "true"
+            ):
+                try:
+                    from app.services.growth.repurposer import repurpose_article
+                    await repurpose_article(self.db, db_article.id, enforce_daily_cap=True)
+                except Exception as growth_err:
+                    print(f"[GROWTH] Auto-repurpose warning for {db_article.slug}: {growth_err}")
             
         except Exception as e:
             print(f"Failed to process topic '{title}': {e}")

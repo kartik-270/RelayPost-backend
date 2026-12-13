@@ -432,13 +432,6 @@ def suggest_links(db: Session, article_id: uuid.UUID):
 
 # --- Interactions (Likes, Views, Reflections) ---
 
-def add_view(db: Session, article_id: uuid.UUID):
-    article = db.query(models.Article).filter(models.Article.id == article_id).first()
-    if article:
-        article.views_count += 1
-        db.commit()
-    return article
-
 def toggle_like(db: Session, article_id: uuid.UUID, user_id: uuid.UUID):
     existing_like = db.query(models.ArticleLike).filter(
         models.ArticleLike.article_id == article_id,
@@ -601,11 +594,30 @@ def update_system_settings(db: Session, data: SystemSettingsBase):
 
 # --- Discovery & Newsletter ---
 
-def subscribe_newsletter(db: Session, email: str):
-    existing = db.query(models.NewsletterSubscription).filter(models.NewsletterSubscription.email == email).first()
+def subscribe_newsletter(
+    db: Session,
+    email: str,
+    utm_source: Optional[str] = None,
+    utm_campaign: Optional[str] = None,
+    source_slug: Optional[str] = None,
+):
+    clean_email = email.strip().lower()
+    existing = db.query(models.NewsletterSubscription).filter(
+        models.NewsletterSubscription.email == clean_email
+    ).first()
     if existing:
+        if not existing.is_active:
+            existing.is_active = True
+            db.commit()
+            db.refresh(existing)
         return existing
-    db_sub = models.NewsletterSubscription(email=email)
+    db_sub = models.NewsletterSubscription(
+        email=clean_email,
+        utm_source=utm_source[:80] if utm_source else None,
+        utm_campaign=utm_campaign[:120] if utm_campaign else None,
+        source_slug=source_slug[:240] if source_slug else None,
+        is_active=True,
+    )
     db.add(db_sub)
     db.commit()
     db.refresh(db_sub)

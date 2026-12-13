@@ -8,7 +8,7 @@ PRO: -1 = unlimited.
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from sqlalchemy.orm import Session
-from sqlalchemy import and_
+from sqlalchemy import and_, func, case, distinct
 from app.models import models
 
 
@@ -178,3 +178,247 @@ def get_usage_status(db: Session, user_id: str, tier: str) -> dict:
     for feature in limits:
         status[feature] = check_limit(db, user_id, feature, tier)
     return {"user_id": user_id, "tier": tier, "features": status}
+
+
+# ── Growth & First-Party Attribution ──────────────────────────────────────────
+
+ALLOWED_GROWTH_EVENTS = {
+    "page_view",
+    "engaged_read",
+    "share_click",
+    "newsletter_signup",
+    "account_signup",
+}
+
+
+def _clean_str(val: Optional[str], max_len: int = 120) -> Optional[str]:
+    if not val:
+        return None
+    cleaned = val.strip()[:max_len]
+    return cleaned or None
+
+
+def record_growth_event(db: Session, data: dict) -> dict:
+    """Persist an anonymous attribution or conversion event."""
+    event_type = (data.get("event_type") or "").strip().lower()
+    if event_type not in ALLOWED_GROWTH_EVENTS:
+        return {"recorded": False, "reason": "unsupported_event_type"}
+
+    anon_id = _clean_str(data.get("anon_session_id"), 80) or "unknown"
+    event = models.GrowthEvent(
+        anon_session_id=anon_id,
+        user_id=_clean_str(data.get("user_id"), 80),
+        event_type=event_type,
+        content_type=_clean_str(data.get("content_type"), 32),
+        content_id=_clean_str(data.get("content_id"), 120),
+        slug=_clean_str(data.get("slug"), 240),
+        category=_clean_str(data.get("category"), 80),
+        utm_source=_clean_str(data.get("utm_source"), 80),
+        utm_medium=_clean_str(data.get("utm_medium"), 80),
+        utm_campaign=_clean_str(data.get("utm_campaign"), 120),
+        utm_content=_clean_str(data.get("utm_content"), 120),
+        referrer_domain=_clean_str(data.get("referrer_domain"), 120),
+        duration_seconds=max(0, min(int(data.get("duration_seconds") or 0), 7200)),
+        is_returning=bool(data.get("is_returning", False)),
+    )
+    db.add(event)
+    db.commit()
+    return {"recorded": True, "id": str(event.id)}
+
+
+def get_growth_analytics_summary(db: Session, days: int = 30) -> dict:
+    """Aggregate first-party traffic, engagement, and conversion metrics."""
+    days = max(1, min(days, 180))
+    cutoff = _now() - timedelta(days=days)
+    base_filter = models.GrowthEvent.created_at >= cutoff
+
+    totals_row = db.query(
+        func.sum(case((models.GrowthEvent.event_type == "page_view", 1), else_=0)).label("views"),
+        func.count(distinct(models.GrowthEvent.anon_session_id)).label("unique_visitors"),
+        func.count(distinct(case((models.GrowthEvent.is_returning == True, models.GrowthEvent.anon_session_id), else_=None))).label("returning_visitors"),
+        func.sum(case((models.GrowthEvent.event_type == "engaged_read", 1), else_=0)).label("engaged_reads"),
+        func.sum(case((models.GrowthEvent.event_type == "share_click", 1), else_=0)).label("share_clicks"),
+        func.sum(case((models.GrowthEvent.event_type == "newsletter_signup", 1), else_=0)).label("newsletter_signups"),
+        func.sum(case((models.GrowthEvent.event_type == "account_signup", 1), else_=0)).label("account_signups"),
+        func.avg(case((models.GrowthEvent.duration_seconds > 0, models.GrowthEvent.duration_seconds), else_=None)).label("avg_duration"),
+    ).filter(base_filter).first()
+
+    views = int(totals_row.views or 0)
+    unique_visitors = int(totals_row.unique_visitors or 0)
+    returning_visitors = int(totals_row.returning_visitors or 0)
+    engaged_reads = int(totals_row.engaged_reads or 0)
+    share_clicks = int(totals_row.share_clicks or 0)
+    newsletter_signups = int(totals_row.newsletter_signups or 0)
+    account_signups = int(totals_row.account_signups or 0)
+    total_signups = newsletter_signups + account_signups
+
+    channel_expr = func.coalesce(
+        func.nullif(models.GrowthEvent.utm_source, ""),
+        func.nullif(models.GrowthEvent.referrer_domain, ""),
+        "direct",
+    )
+    channel_rows = (
+        db.query(
+            channel_expr.label("channel"),
+            func.sum(case((models.GrowthEvent.event_type == "page_view", 1), else_=0)).label("views"),
+            func.count(distinct(models.GrowthEvent.anon_session_id)).label("unique_visitors"),
+            func.sum(case((models.GrowthEvent.event_type == "engaged_read", 1), else_=0)).label("engaged_reads"),
+            func.sum(case((models.GrowthEvent.event_type.in_(["newsletter_signup", "account_signup"]), 1), else_=0)).label("signups"),
+            func.sum(case((models.GrowthEvent.event_type == "share_click", 1), else_=0)).label("shares"),
+        )
+        .filter(base_filter)
+        .group_by(channel_expr)
+        .order_by(func.sum(case((models.GrowthEvent.event_type == "page_view", 1), else_=0)).desc())
+        .limit(15)
+        .all()
+    )
+
+    by_channel = []
+    for row in channel_rows:
+        c_views = int(row.views or 0)
+        c_engaged = int(row.engaged_reads or 0)
+        c_signups = int(row.signups or 0)
+        by_channel.append({
+            "channel": row.channel,
+            "views": c_views,
+            "unique_visitors": int(row.unique_visitors or 0),
+            "engaged_reads": c_engaged,
+            "signups": c_signups,
+            "shares": int(row.shares or 0),
+            "engagement_rate": round((c_engaged / c_views) * 100, 1) if c_views else 0.0,
+            "signup_rate": round((c_signups / c_views) * 100, 2) if c_views else 0.0,
+        })
+
+    category_expr = func.coalesce(func.nullif(models.GrowthEvent.category, ""), "General")
+    category_rows = (
+        db.query(
+            category_expr.label("category"),
+            func.sum(case((models.GrowthEvent.event_type == "page_view", 1), else_=0)).label("views"),
+            func.sum(case((models.GrowthEvent.event_type == "engaged_read", 1), else_=0)).label("engaged_reads"),
+            func.sum(case((models.GrowthEvent.event_type.in_(["newsletter_signup", "account_signup"]), 1), else_=0)).label("signups"),
+        )
+        .filter(base_filter)
+        .group_by(category_expr)
+        .order_by(func.sum(case((models.GrowthEvent.event_type == "page_view", 1), else_=0)).desc())
+        .limit(12)
+        .all()
+    )
+
+    by_category = [
+        {
+            "category": row.category,
+            "views": int(row.views or 0),
+            "engaged_reads": int(row.engaged_reads or 0),
+            "signups": int(row.signups or 0),
+        }
+        for row in category_rows
+    ]
+
+    campaign_rows = (
+        db.query(
+            models.GrowthEvent.utm_campaign.label("campaign"),
+            models.GrowthEvent.utm_source.label("source"),
+            func.sum(case((models.GrowthEvent.event_type == "page_view", 1), else_=0)).label("views"),
+            func.sum(case((models.GrowthEvent.event_type == "engaged_read", 1), else_=0)).label("engaged_reads"),
+            func.sum(case((models.GrowthEvent.event_type.in_(["newsletter_signup", "account_signup"]), 1), else_=0)).label("signups"),
+        )
+        .filter(base_filter, models.GrowthEvent.utm_campaign.isnot(None), models.GrowthEvent.utm_campaign != "")
+        .group_by(models.GrowthEvent.utm_campaign, models.GrowthEvent.utm_source)
+        .order_by(func.sum(case((models.GrowthEvent.event_type == "page_view", 1), else_=0)).desc())
+        .limit(15)
+        .all()
+    )
+
+    by_campaign = [
+        {
+            "campaign": row.campaign,
+            "source": row.source or "unknown",
+            "views": int(row.views or 0),
+            "engaged_reads": int(row.engaged_reads or 0),
+            "signups": int(row.signups or 0),
+        }
+        for row in campaign_rows
+    ]
+
+    top_content_rows = (
+        db.query(
+            models.GrowthEvent.slug.label("slug"),
+            models.GrowthEvent.content_type.label("content_type"),
+            func.max(models.GrowthEvent.category).label("category"),
+            func.sum(case((models.GrowthEvent.event_type == "page_view", 1), else_=0)).label("views"),
+            func.sum(case((models.GrowthEvent.event_type == "engaged_read", 1), else_=0)).label("engaged_reads"),
+            func.sum(case((models.GrowthEvent.event_type.in_(["newsletter_signup", "account_signup"]), 1), else_=0)).label("signups"),
+        )
+        .filter(base_filter, models.GrowthEvent.slug.isnot(None), models.GrowthEvent.slug != "")
+        .group_by(models.GrowthEvent.slug, models.GrowthEvent.content_type)
+        .order_by(func.sum(case((models.GrowthEvent.event_type == "page_view", 1), else_=0)).desc())
+        .limit(10)
+        .all()
+    )
+
+    top_content = [
+        {
+            "slug": row.slug,
+            "content_type": row.content_type or "article",
+            "category": row.category or "General",
+            "views": int(row.views or 0),
+            "engaged_reads": int(row.engaged_reads or 0),
+            "signups": int(row.signups or 0),
+        }
+        for row in top_content_rows
+    ]
+
+    # Daily trend in Python across bounded recent rows for DB portability (Postgres & SQLite tests)
+    trend_days = min(days, 30)
+    trend_cutoff = (_now() - timedelta(days=trend_days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    recent_events = (
+        db.query(models.GrowthEvent.event_type, models.GrowthEvent.created_at)
+        .filter(models.GrowthEvent.created_at >= trend_cutoff)
+        .all()
+    )
+    trend_map = {}
+    for offset in range(trend_days):
+        d = (trend_cutoff + timedelta(days=offset)).date().isoformat()
+        trend_map[d] = {"date": d, "views": 0, "engaged_reads": 0, "signups": 0}
+    for ev_type, ts in recent_events:
+        if not ts:
+            continue
+        d_str = ts.astimezone(timezone.utc).date().isoformat() if ts.tzinfo else ts.date().isoformat()
+        if d_str in trend_map:
+            if ev_type == "page_view":
+                trend_map[d_str]["views"] += 1
+            elif ev_type == "engaged_read":
+                trend_map[d_str]["engaged_reads"] += 1
+            elif ev_type in ("newsletter_signup", "account_signup"):
+                trend_map[d_str]["signups"] += 1
+
+    return {
+        "days": days,
+        "summary": {
+            "total_views": views,
+            "unique_visitors": unique_visitors,
+            "returning_visitors": returning_visitors,
+            "returning_rate": round((returning_visitors / unique_visitors) * 100, 1) if unique_visitors else 0.0,
+            "engaged_reads": engaged_reads,
+            "engagement_rate": round((engaged_reads / views) * 100, 1) if views else 0.0,
+            "share_clicks": share_clicks,
+            "newsletter_signups": newsletter_signups,
+            "account_signups": account_signups,
+            "total_signups": total_signups,
+            "signup_conversion_rate": round((total_signups / unique_visitors) * 100, 2) if unique_visitors else 0.0,
+            "avg_duration_seconds": round(float(totals_row.avg_duration or 0), 1),
+        },
+        "by_channel": by_channel,
+        "by_category": by_category,
+        "by_campaign": by_campaign,
+        "top_content": top_content,
+        "daily_trend": list(trend_map.values()),
+    }
+
+
+def prune_old_growth_events(db: Session, days: int = 90) -> int:
+    """Keep tracking_db compact by deleting raw attribution events older than `days`."""
+    cutoff = _now() - timedelta(days=max(7, days))
+    deleted = db.query(models.GrowthEvent).filter(models.GrowthEvent.created_at < cutoff).delete()
+    db.commit()
+    return int(deleted or 0)

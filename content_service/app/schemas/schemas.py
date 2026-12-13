@@ -286,6 +286,9 @@ class AdminNotificationResponse(AdminNotificationBase):
 # -- Discovery & Newsletter --
 class NewsletterCreate(BaseModel):
     email: str
+    utm_source: Optional[str] = None
+    utm_campaign: Optional[str] = None
+    source_slug: Optional[str] = None
 
 class FollowToggle(BaseModel):
     user_id: str

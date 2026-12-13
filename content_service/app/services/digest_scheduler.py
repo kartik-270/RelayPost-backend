@@ -30,9 +30,9 @@ from sqlalchemy import text
 
 log = logging.getLogger(__name__)
 
-FRONTEND_URL    = os.environ.get("CORS_ORIGINS", "http://localhost:3000").split(",")[0].strip()
-AUTH_SERVICE_URL = os.environ.get("AUTH_SERVICE_URL", "http://auth_service:8000")
-INTERNAL_SECRET  = os.environ.get("INTERNAL_SECRET", "relaypost-internal")
+FRONTEND_URL    = (os.environ.get("FRONTEND_URL") or os.environ.get("CORS_ORIGINS") or "http://localhost:3000").split(",")[0].strip()
+AUTH_SERVICE_URL = os.environ.get("AUTH_SERVICE_URL") or "http://auth_service:8000"
+INTERNAL_SECRET  = os.environ.get("INTERNAL_SECRET") or "relaypost-internal"
 BATCH_SIZE       = int(os.environ.get("DIGEST_EMAIL_BATCH_SIZE", "50"))
 BATCH_DELAY_SEC  = float(os.environ.get("DIGEST_EMAIL_BATCH_DELAY", "2.0"))
 
@@ -123,20 +123,48 @@ async def _run_digest_job():
                     log.info(f"[DIGEST] Emails already sent for {week_label} — skipping dispatch.")
                     return
         
-                # ── Step 4: Fetch users + filter opt-outs ────────────────────────────
+                # ── Step 4: Fetch users + merge newsletter leads + filter opt-outs ───
+                from app.models.models import NewsletterSubscription
+                from app.services.growth.utm import sign_opt_out_token
+
                 all_users = await _fetch_all_users()
-                if not all_users:
-                    log.warning("[DIGEST] No users returned from auth_service — skipping email batch.")
-                    return
-        
-                # Build opt-out set
                 opted_out_ids = {
                     str(row.user_id)
                     for row in db.query(DigestOptOut.user_id).all()
                 }
-        
-                recipients = [u for u in all_users if u.get("user_id") not in opted_out_ids]
-                log.info(f"[DIGEST] Sending to {len(recipients)} users ({len(all_users) - len(recipients)} opted out)...")
+                opted_out_emails = {
+                    row.email.strip().lower()
+                    for row in db.query(DigestOptOut.email).all()
+                    if row.email
+                }
+
+                recipients = []
+                seen_emails = set()
+                for u in all_users:
+                    em = (u.get("email") or "").strip().lower()
+                    if not em or u.get("user_id") in opted_out_ids or em in opted_out_emails:
+                        continue
+                    seen_emails.add(em)
+                    recipients.append(u)
+
+                # Also include email-only newsletter leads gathered on the site
+                leads = db.query(NewsletterSubscription).filter(NewsletterSubscription.is_active == True).all()
+                for lead in leads:
+                    em = (lead.email or "").strip().lower()
+                    if not em or em in seen_emails or em in opted_out_emails:
+                        continue
+                    seen_emails.add(em)
+                    recipients.append({
+                        "user_id": "",
+                        "email": em,
+                        "display_name": em.split("@")[0],
+                    })
+
+                if not recipients:
+                    log.warning("[DIGEST] No eligible recipients — skipping email batch.")
+                    return
+
+                log.info(f"[DIGEST] Sending to {len(recipients)} recipients...")
         
                 # ── Step 5: Batched email dispatch ────────────────────────────────────
                 emails_sent = 0
@@ -149,7 +177,13 @@ async def _run_digest_job():
                         tasks = []
                         for user in batch:
                             user_id = user.get("user_id", "")
-                            opt_out_url = f"{FRONTEND_URL}/digest/opt-out?user_id={user_id}&token={user_id}"
+                            if user_id:
+                                tok = sign_opt_out_token(user_id)
+                                opt_out_url = f"{FRONTEND_URL}/digest/opt-out?user_id={user_id}&token={tok}"
+                            else:
+                                tok = sign_opt_out_token(user["email"])
+                                from urllib.parse import quote
+                                opt_out_url = f"{FRONTEND_URL}/digest/opt-out?email={quote(user['email'])}&token={tok}"
                             tasks.append(_send_email_to_user(client, user, digest_dict, opt_out_url, user.get("display_name", "")))
         
                         results = await asyncio.gather(*tasks, return_exceptions=True)

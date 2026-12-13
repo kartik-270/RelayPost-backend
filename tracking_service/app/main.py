@@ -91,3 +91,39 @@ def get_usage_status(user_id: str, tier: str = "free", db: Session = Depends(get
     Used by the frontend to show usage meters.
     """
     return crud.get_usage_status(db, user_id, tier)
+
+
+class GrowthEventRequest(BaseModel):
+    anon_session_id: str
+    user_id: Optional[str] = None
+    event_type: str
+    content_type: Optional[str] = None
+    content_id: Optional[str] = None
+    slug: Optional[str] = None
+    category: Optional[str] = None
+    utm_source: Optional[str] = None
+    utm_medium: Optional[str] = None
+    utm_campaign: Optional[str] = None
+    utm_content: Optional[str] = None
+    referrer_domain: Optional[str] = None
+    duration_seconds: int = 0
+    is_returning: bool = False
+
+
+@app.post("/events")
+def track_growth_event(payload: GrowthEventRequest, db: Session = Depends(get_db)):
+    """Record anonymous first-party attribution and engagement events."""
+    return crud.record_growth_event(db, payload.model_dump())
+
+
+@app.get("/analytics/growth-summary")
+def growth_analytics_summary(days: int = 30, db: Session = Depends(get_db)):
+    """Aggregated channel, category, campaign, and conversion funnel metrics."""
+    return crud.get_growth_analytics_summary(db, days=days)
+
+
+@app.post("/events/prune")
+def prune_growth_events(days: int = 90, db: Session = Depends(get_db)):
+    """Prune raw growth events older than `days` to keep database compact."""
+    deleted = crud.prune_old_growth_events(db, days=days)
+    return {"deleted": deleted}

@@ -94,6 +94,76 @@ async def update_global_trends_task():
         db.commit()
         db.close()
 
+
+async def run_growth_publish_task():
+    """Publish approved/scheduled growth assets every 15 minutes (lock 1011)."""
+    db: Session = SessionLocal()
+    if not db.execute(text("SELECT pg_try_advisory_lock(1011)")).scalar():
+        db.close()
+        return
+    try:
+        from app.services.growth.publishers import run_scheduled_distribution
+        await run_scheduled_distribution(db)
+    except Exception as e:
+        print(f"[GROWTH PUBLISH] Error: {e}")
+    finally:
+        db.execute(text("SELECT pg_advisory_unlock(1011)"))
+        db.commit()
+        db.close()
+
+
+async def run_growth_discovery_task():
+    """Daily zero-cost Reddit/HN/YouTube opportunity discovery (lock 1012)."""
+    db: Session = SessionLocal()
+    if not db.execute(text("SELECT pg_try_advisory_lock(1012)")).scalar():
+        db.close()
+        return
+    try:
+        from app.services.growth.discovery import run_daily_discovery
+        await run_daily_discovery(db)
+    except Exception as e:
+        print(f"[GROWTH DISCOVERY] Error: {e}")
+    finally:
+        db.execute(text("SELECT pg_advisory_unlock(1012)"))
+        db.commit()
+        db.close()
+
+
+async def run_growth_advisor_task():
+    """Weekly SQL aggregation + 1 Gemini growth recommendation (lock 1013)."""
+    db: Session = SessionLocal()
+    if not db.execute(text("SELECT pg_try_advisory_lock(1013)")).scalar():
+        db.close()
+        return
+    try:
+        from app.services.growth.advisor import run_weekly_advisor
+        await run_weekly_advisor(db, days=30)
+    except Exception as e:
+        print(f"[GROWTH ADVISOR] Error: {e}")
+    finally:
+        db.execute(text("SELECT pg_advisory_unlock(1013)"))
+        db.commit()
+        db.close()
+
+
+async def run_growth_prune_task():
+    """Prune raw tracking_db attribution events >90 days old to keep DB compact (lock 1014)."""
+    import httpx
+    db: Session = SessionLocal()
+    if not db.execute(text("SELECT pg_try_advisory_lock(1014)")).scalar():
+        db.close()
+        return
+    try:
+        tracking_url = os.environ.get("TRACKING_SERVICE_URL", "http://tracking_service:8003")
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            await client.post(f"{tracking_url}/events/prune", params={"days": 90})
+    except Exception as e:
+        print(f"[GROWTH PRUNE] Error: {e}")
+    finally:
+        db.execute(text("SELECT pg_advisory_unlock(1014)"))
+        db.commit()
+        db.close()
+
 class AutomationScheduler:
     def __init__(self):
         jobstores = {
@@ -146,6 +216,36 @@ class AutomationScheduler:
             replace_existing=True,
             misfire_grace_time=3600
         )
+
+        if os.getenv("DISABLE_GROWTH_JOBS", "").lower() != "true":
+            self.scheduler.add_job(
+                run_growth_publish_task,
+                CronTrigger(minute="*/15"),
+                id="growth_publish_job",
+                replace_existing=True,
+                misfire_grace_time=900,
+            )
+            self.scheduler.add_job(
+                run_growth_discovery_task,
+                CronTrigger(hour=7, minute=15),
+                id="growth_discovery_job",
+                replace_existing=True,
+                misfire_grace_time=3600,
+            )
+            self.scheduler.add_job(
+                run_growth_advisor_task,
+                CronTrigger(day_of_week="mon", hour=5, minute=0),
+                id="growth_advisor_job",
+                replace_existing=True,
+                misfire_grace_time=3600,
+            )
+            self.scheduler.add_job(
+                run_growth_prune_task,
+                CronTrigger(day_of_week="sun", hour=4, minute=0),
+                id="growth_prune_job",
+                replace_existing=True,
+                misfire_grace_time=3600,
+            )
 
         try:
             self.scheduler.start()

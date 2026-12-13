@@ -34,6 +34,7 @@ from app.schemas import schemas
 from app.core.database import engine, get_db
 from app.core.auth_deps import verify_token, verify_token_optional, get_current_publisher, get_current_admin, TokenData, require_tier
 from app.services.automation.scheduler import automation_scheduler
+from app.api.routers import growth as growth_router
 
 
 class UnsplashRateLimiter:
@@ -328,7 +329,13 @@ def get_popular_string_keywords(limit: int = 10, db: Session = Depends(get_db)):
 
 @app.post("/public/newsletter/subscribe")
 def subscribe_newsletter(sub: schemas.NewsletterCreate, db: Session = Depends(get_db)):
-    crud.subscribe_newsletter(db, sub.email)
+    crud.subscribe_newsletter(
+        db,
+        sub.email,
+        utm_source=sub.utm_source,
+        utm_campaign=sub.utm_campaign,
+        source_slug=sub.source_slug,
+    )
     return {"message": "Subscribed successfully"}
 
 @app.post("/public/follow/toggle", response_model=Optional[schemas.FollowResponse])
@@ -686,10 +693,31 @@ def suggest_links(article_id: uuid.UUID, db: Session = Depends(get_db), current_
 
 # --- ARTICLE CRUD ---
 
+def _queue_growth_repurpose(article_id: uuid.UUID):
+    if os.getenv("GROWTH_AUTO_REPURPOSE", "true").lower() != "true":
+        return
+    import asyncio
+    from app.services.growth.repurposer import repurpose_article
+
+    async def _run():
+        bg_db = AutomationSessionLocal()
+        try:
+            await repurpose_article(bg_db, article_id, enforce_daily_cap=True)
+        except Exception as e:
+            print(f"[GROWTH] Background repurpose failed: {e}")
+        finally:
+            bg_db.close()
+
+    asyncio.run(_run())
+
+
 @app.post("/admin/articles", response_model=schemas.ArticleResponse)
-def create_article(article: schemas.ArticleCreate, db: Session = Depends(get_db), current_user: TokenData = Depends(get_current_publisher)):
+def create_article(article: schemas.ArticleCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_user: TokenData = Depends(get_current_publisher)):
     article.author_id = current_user.user_id
-    return crud.create_article(db=db, article=article)
+    created = crud.create_article(db=db, article=article)
+    if created.status == models.ArticleStatus.PUBLISHED:
+        background_tasks.add_task(_queue_growth_repurpose, created.id)
+    return created
 
 @app.get("/admin/articles", response_model=schemas.PaginatedArticleResponse)
 def get_all_articles(
@@ -740,11 +768,15 @@ def get_admin_article(article_id: uuid.UUID, db: Session = Depends(get_db), curr
     return article
 
 @app.put("/admin/articles/{article_id}", response_model=schemas.ArticleResponse)
-def update_article(article_id: uuid.UUID, update_data: schemas.ArticleUpdate, db: Session = Depends(get_db), current_user: TokenData = Depends(get_current_publisher)):
+def update_article(article_id: uuid.UUID, update_data: schemas.ArticleUpdate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_user: TokenData = Depends(get_current_publisher)):
     db_article = crud.get_article(db, article_id=article_id)
     if not db_article:
         raise HTTPException(status_code=404, detail="Article not found")
-    return crud.update_article(db=db, db_article=db_article, update_data=update_data, current_user_id=uuid.UUID(current_user.user_id))
+    was_published = db_article.status == models.ArticleStatus.PUBLISHED
+    updated = crud.update_article(db=db, db_article=db_article, update_data=update_data, current_user_id=uuid.UUID(current_user.user_id))
+    if not was_published and updated.status == models.ArticleStatus.PUBLISHED:
+        background_tasks.add_task(_queue_growth_repurpose, updated.id)
+    return updated
 
 @app.put("/admin/articles/{article_id}/placement", response_model=schemas.ArticleResponse)
 def update_article_placement(article_id: uuid.UUID, update_data: schemas.ArticlePlacementUpdate, db: Session = Depends(get_db), current_user: TokenData = Depends(get_current_publisher)):
@@ -1508,20 +1540,47 @@ def digest_opt_out_status(
 
 
 class OptOutByIdPayload(BaseModel):
-    user_id: str
+    user_id: Optional[str] = None
+    email: Optional[str] = None
+    token: Optional[str] = None
 
 
 @app.post("/digest/opt-out-by-id")
 def digest_opt_out_by_id(payload: OptOutByIdPayload, db: Session = Depends(get_db)):
     """
-    Public opt-out endpoint called from the email unsubscribe link.
-    Does NOT require authentication — the user_id in the link acts as the identifier.
-    In production, sign the URL with a HMAC token for security.
+    Public opt-out endpoint called from email unsubscribe links.
+    Supports HMAC-signed user_id or email links (plus legacy user_id links).
     """
+    from app.services.growth.utm import verify_opt_out_token
+
+    if payload.email:
+        clean_email = payload.email.strip().lower()
+        if not verify_opt_out_token(clean_email, payload.token):
+            raise HTTPException(status_code=403, detail="Invalid unsubscribe token")
+        sub = db.query(models.NewsletterSubscription).filter(
+            models.NewsletterSubscription.email == clean_email
+        ).first()
+        if sub:
+            sub.is_active = False
+        existing_opt = db.query(models.DigestOptOut).filter(
+            models.DigestOptOut.email == clean_email
+        ).first()
+        if not existing_opt:
+            db.add(models.DigestOptOut(user_id=uuid.uuid5(uuid.NAMESPACE_DNS, clean_email), email=clean_email))
+        db.commit()
+        return {"status": "opted_out"}
+
+    if not payload.user_id:
+        raise HTTPException(status_code=400, detail="Missing user_id or email")
+
     try:
         uid = uuid.UUID(payload.user_id)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid user_id")
+
+    # Verify HMAC token when supplied (non-legacy links)
+    if payload.token and payload.token != payload.user_id and not verify_opt_out_token(payload.user_id, payload.token):
+        raise HTTPException(status_code=403, detail="Invalid unsubscribe token")
 
     existing = db.query(models.DigestOptOut).filter(
         models.DigestOptOut.user_id == uid
@@ -1531,6 +1590,9 @@ def digest_opt_out_by_id(payload: OptOutByIdPayload, db: Session = Depends(get_d
         db.add(opt_out)
         db.commit()
     return {"status": "opted_out"}
+
+
+app.include_router(growth_router.router)
 
 
 # =============================================================================

@@ -310,6 +310,10 @@ class NewsletterSubscription(Base):
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
     email = Column(String, unique=True, index=True, nullable=False)
+    utm_source = Column(String, nullable=True)
+    utm_campaign = Column(String, nullable=True)
+    source_slug = Column(String, nullable=True)
+    is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 class UserFollow(Base):
@@ -400,4 +404,72 @@ class AutomationState(Base):
     key = Column(String, primary_key=True, nullable=False)
     value = Column(JSONB, nullable=False, default=list)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GROWTH & DISTRIBUTION ENGINE (Minimal 3-table schema)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class GrowthCampaign(Base):
+    """Groups repurposed social/distribution assets per promoted article or initiative."""
+    __tablename__ = "growth_campaigns"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    article_id = Column(UUID(as_uuid=True), ForeignKey("articles.id", ondelete="SET NULL"), nullable=True, index=True)
+    news_article_id = Column(Integer, nullable=True, index=True)
+    title = Column(String, nullable=False)
+    category_name = Column(String, index=True, nullable=True)
+    utm_campaign = Column(String, index=True, nullable=False)
+    status = Column(String, default="active", nullable=False)  # draft | active | paused | completed
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+    assets = relationship("GrowthAsset", back_populates="campaign", cascade="all, delete-orphan")
+
+
+class GrowthAsset(Base):
+    """Stores platform-specific repurposed copy, schedule, and publish state."""
+    __tablename__ = "growth_assets"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    campaign_id = Column(UUID(as_uuid=True), ForeignKey("growth_campaigns.id", ondelete="CASCADE"), nullable=False, index=True)
+    article_id = Column(UUID(as_uuid=True), ForeignKey("articles.id", ondelete="SET NULL"), nullable=True, index=True)
+
+    # telegram | x | linkedin | instagram | bluesky | reddit | quora | shorts_script | newsletter
+    channel = Column(String, index=True, nullable=False)
+    variant_label = Column(String, default="A", nullable=False)
+    payload = Column(JSONB, nullable=False, default=dict)
+    media_url = Column(String, nullable=True)
+    utm_url = Column(String, nullable=False)
+
+    # pending_approval | approved | scheduled | published | manual_ready | rejected | failed
+    status = Column(String, default="pending_approval", index=True, nullable=False)
+    scheduled_at = Column(DateTime(timezone=True), index=True, nullable=True)
+    published_at = Column(DateTime(timezone=True), nullable=True)
+    external_post_id = Column(String, nullable=True)
+    retry_count = Column(Integer, default=0, nullable=False)
+    error_message = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    campaign = relationship("GrowthCampaign", back_populates="assets")
+
+
+class GrowthOpportunity(Base):
+    """Discovered external discussions (Reddit/HN) and public creators for manual outreach."""
+    __tablename__ = "growth_opportunities"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    opportunity_type = Column(String, index=True, nullable=False)  # thread | creator | trend
+    platform = Column(String, index=True, nullable=False)          # reddit | youtube | hn | web
+    title_or_name = Column(String, nullable=False)
+    source_url = Column(String, unique=True, index=True, nullable=False)
+    contact_or_handle = Column(String, nullable=True)
+    category_name = Column(String, index=True, nullable=True)
+    relevance_score = Column(Float, default=0.0, nullable=False)
+    related_article_id = Column(UUID(as_uuid=True), ForeignKey("articles.id", ondelete="SET NULL"), nullable=True)
+    suggested_draft = Column(String, nullable=True)
+
+    # new | approved | engaged | dismissed
+    status = Column(String, default="new", index=True, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
 

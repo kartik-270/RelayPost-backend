@@ -487,3 +487,142 @@ async def send_weekly_digest_email(
         return False
 
 
+async def send_growth_campaign_email(
+    email: str,
+    display_name: str,
+    subject: str,
+    headline: str,
+    intro_text: str,
+    articles: list,
+    cta_label: str,
+    cta_url: str,
+    opt_out_url: str,
+    frontend_url: str,
+) -> bool:
+    """
+    Send a curated articles highlight or subscription upgrade campaign email.
+    Respects RelayPost branding and includes mandatory unsubscribe footer.
+    """
+    from html import escape
+
+    safe_name = escape(display_name or "Reader")
+    safe_headline = escape(headline or "Top Intelligence from RelayPost")
+    safe_intro = escape(intro_text or "")
+    safe_cta_label = escape(cta_label or "Explore RelayPost")
+
+    articles_html = ""
+    for item in (articles or [])[:5]:
+        t = escape(item.get("title", ""))
+        cat = escape(item.get("category", "Intelligence"))
+        excerpt = escape((item.get("excerpt") or "")[:160])
+        url = item.get("url") or frontend_url
+        articles_html += f"""
+        <div style="padding:14px 0;border-bottom:1px solid #e2e8f0;">
+          <p style="margin:0 0 4px;font-size:10px;font-weight:800;letter-spacing:0.12em;text-transform:uppercase;color:#4f46e5;">{cat}</p>
+          <p style="margin:0 0 6px;font-size:15px;font-weight:700;color:#0f172a;line-height:1.4;">
+            <a href="{url}" style="color:#0f172a;text-decoration:none;">{t}</a>
+          </p>
+          {f'<p style="margin:0 0 6px;font-size:13px;color:#475569;line-height:1.5;">{excerpt}</p>' if excerpt else ''}
+          <a href="{url}" style="font-size:12px;font-weight:700;color:#4f46e5;text-decoration:none;">Read article →</a>
+        </div>"""
+
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
+<body style="margin:0;padding:0;background:#f8fafc;font-family:'Helvetica Neue',Arial,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#f8fafc;">
+<tr><td align="center" style="padding:24px 16px;">
+  <table width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;">
+    <tr>
+      <td style="background:linear-gradient(135deg,#1e1b4b 0%,#4f46e5 100%);border-radius:16px 16px 0 0;padding:28px 32px;">
+        <p style="margin:0 0 6px;font-size:10px;font-weight:900;letter-spacing:0.2em;text-transform:uppercase;color:rgba(255,255,255,0.65);">RelayPost Dispatch</p>
+        <h1 style="margin:0;font-size:24px;font-weight:900;color:#ffffff;line-height:1.25;">{safe_headline}</h1>
+      </td>
+    </tr>
+    <tr>
+      <td style="background:#ffffff;padding:28px 32px;">
+        <p style="margin:0 0 14px;font-size:15px;color:#1e293b;">Hi {safe_name},</p>
+        <p style="margin:0 0 20px;font-size:14px;color:#475569;line-height:1.65;">{safe_intro}</p>
+        {articles_html}
+        <div style="text-align:center;margin:28px 0 8px;">
+          <a href="{cta_url}" style="display:inline-block;background:#4f46e5;color:#ffffff;font-size:14px;font-weight:800;padding:13px 28px;border-radius:10px;text-decoration:none;">{safe_cta_label}</a>
+        </div>
+      </td>
+    </tr>
+    <tr>
+      <td style="background:#0f172a;padding:20px 32px;border-radius:0 0 16px 16px;text-align:center;">
+        <p style="margin:0;font-size:11px;color:rgba(255,255,255,0.55);line-height:1.6;">
+          You are receiving this because you signed up for RelayPost updates.<br/>
+          <a href="{opt_out_url}" style="color:rgba(255,255,255,0.75);text-decoration:underline;">Unsubscribe from email updates</a>
+          &nbsp;·&nbsp;
+          <a href="{frontend_url}/pricing" style="color:rgba(255,255,255,0.75);text-decoration:underline;">Plans &amp; Pricing</a>
+        </p>
+      </td>
+    </tr>
+  </table>
+</td></tr>
+</table>
+</body>
+</html>"""
+
+    msg = MessageSchema(
+        subject=subject,
+        recipients=[email],
+        body=html,
+        subtype=MessageType.html,
+    )
+    fm = FastMail(conf)
+    try:
+        await fm.send_message(msg)
+        return True
+    except Exception as e:
+        print(f"[CAMPAIGN EMAIL ERROR] Failed for {email}: {e}")
+        return False
+
+
+async def send_outreach_email(
+    recipient_email: str,
+    subject: str,
+    body_text: str,
+    reply_to: str = "",
+) -> bool:
+    """
+    Send a clean, personalized 1-to-1 creator/partnership outreach email.
+    Plain editorial layout without newsletter-signup boilerplate.
+    """
+    from html import escape
+
+    paragraphs = "".join(
+        f'<p style="margin:0 0 14px;font-size:14px;color:#1e293b;line-height:1.65;">{escape(p.strip())}</p>'
+        for p in (body_text or "").split("\n\n")
+        if p.strip()
+    )
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"></head>
+<body style="margin:0;padding:24px;background:#ffffff;font-family:'Helvetica Neue',Arial,sans-serif;">
+  <div style="max-width:580px;">
+    {paragraphs}
+    <p style="margin:24px 0 0;font-size:12px;color:#64748b;border-top:1px solid #e2e8f0;padding-top:12px;">
+      Sent by RelayPost Editorial Partnerships · <a href="https://relaypost.me" style="color:#4f46e5;">relaypost.me</a>
+    </p>
+  </div>
+</body>
+</html>"""
+
+    msg = MessageSchema(
+        subject=subject,
+        recipients=[recipient_email],
+        body=html,
+        subtype=MessageType.html,
+        reply_to=[reply_to] if reply_to else [],
+    )
+    fm = FastMail(conf)
+    try:
+        await fm.send_message(msg)
+        return True
+    except Exception as e:
+        print(f"[OUTREACH EMAIL ERROR] Failed for {recipient_email}: {e}")
+        return False
+
+

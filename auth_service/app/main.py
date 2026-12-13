@@ -1141,7 +1141,7 @@ def override_user_subscription(
 
 
 
-INTERNAL_SECRET = os.environ.get("INTERNAL_SECRET", "relaypost-internal")
+INTERNAL_SECRET = os.environ.get("INTERNAL_SECRET") or "relaypost-internal"
 
 from fastapi import Header
 
@@ -1209,5 +1209,102 @@ async def send_digest_email_internal(
     except Exception as e:
         print(f"[DIGEST EMAIL ERROR] {payload.email}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/internal/users/audience-emails")
+def get_audience_emails_internal(
+    tier: Optional[str] = None,
+    db: Session = Depends(get_db),
+    _: None = Depends(_verify_internal),
+):
+    """
+    Returns active user emails with tier/subscription status for growth email targeting.
+    Called internally by content_service growth module.
+    """
+    rows = (
+        db.query(models.User, models.Subscription)
+        .outerjoin(models.Subscription, models.User.id == models.Subscription.user_id)
+        .filter(
+            models.User.is_active == True,
+            models.User.is_deleted == False,
+        )
+        .order_by(models.User.created_at.desc())
+        .all()
+    )
+    results = []
+    for u, sub in rows:
+        user_tier = sub.tier.value if sub and sub.tier else "free"
+        sub_status = sub.status.value if sub and sub.status else "active"
+        if tier and user_tier != tier:
+            continue
+        results.append({
+            "user_id": str(u.id),
+            "email": u.email,
+            "display_name": u.display_name or u.email.split("@")[0],
+            "tier": user_tier,
+            "subscription_status": sub_status,
+            "country": u.country,
+            "created_at": u.created_at.isoformat() if u.created_at else None,
+            "source": "app_signup",
+        })
+    return results
+
+
+class CampaignEmailPayload(BaseModel):
+    email: str
+    display_name: str = "Reader"
+    subject: str
+    headline: str
+    intro_text: str
+    articles: List[dict] = []
+    cta_label: str = "Read on RelayPost"
+    cta_url: str
+    opt_out_url: str
+    frontend_url: str
+
+
+@app.post("/internal/send-campaign-email")
+async def send_campaign_email_internal(
+    payload: CampaignEmailPayload,
+    _: None = Depends(_verify_internal),
+):
+    """Send curated article or subscription upgrade email via auth_service SMTP."""
+    from app.core.mail_utils import send_growth_campaign_email
+    ok = await send_growth_campaign_email(
+        email=payload.email,
+        display_name=payload.display_name,
+        subject=payload.subject,
+        headline=payload.headline,
+        intro_text=payload.intro_text,
+        articles=payload.articles,
+        cta_label=payload.cta_label,
+        cta_url=payload.cta_url,
+        opt_out_url=payload.opt_out_url,
+        frontend_url=payload.frontend_url,
+    )
+    return {"status": "sent" if ok else "failed"}
+
+
+class OutreachEmailPayload(BaseModel):
+    recipient_email: str
+    subject: str
+    body_text: str
+    reply_to: str = ""
+
+
+@app.post("/internal/send-outreach-email")
+async def send_outreach_email_internal(
+    payload: OutreachEmailPayload,
+    _: None = Depends(_verify_internal),
+):
+    """Send a single admin-approved 1-to-1 creator/partnership outreach email."""
+    from app.core.mail_utils import send_outreach_email
+    ok = await send_outreach_email(
+        recipient_email=payload.recipient_email,
+        subject=payload.subject,
+        body_text=payload.body_text,
+        reply_to=payload.reply_to,
+    )
+    return {"status": "sent" if ok else "failed"}
 
 
