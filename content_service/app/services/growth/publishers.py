@@ -16,6 +16,7 @@ from urllib.parse import quote
 import httpx
 from sqlalchemy.orm import Session
 
+from app.core.database import SessionLocal
 from app.models import models
 
 
@@ -23,18 +24,30 @@ AUTO_PUBLISH_CHANNELS = {"telegram", "x", "bluesky", "linkedin", "instagram"}
 MANUAL_ONLY_CHANNELS = {"reddit", "quora", "shorts_script", "newsletter"}
 CHANNEL_COOLDOWN_HOURS = int(os.environ.get("GROWTH_CHANNEL_COOLDOWN_HOURS") or "4")
 ARTICLE_DEDUP_DAYS = int(os.environ.get("GROWTH_ARTICLE_DEDUP_DAYS") or "14")
+X_OAUTH2_STATE_KEY = "x_oauth2_tokens"
+
+
+def _has_x_oauth2() -> bool:
+    return bool(
+        os.getenv("X_OAUTH2_ACCESS_TOKEN")
+        or (os.getenv("X_CLIENT_ID") and os.getenv("X_OAUTH2_REFRESH_TOKEN"))
+    )
+
+
+def _has_x_oauth1() -> bool:
+    return bool(
+        os.getenv("X_API_KEY")
+        and os.getenv("X_API_SECRET")
+        and os.getenv("X_ACCESS_TOKEN")
+        and os.getenv("X_ACCESS_SECRET")
+    )
 
 
 def get_channel_readiness() -> dict:
     """Report which channels have credentials configured (never exposes secret values)."""
     return {
         "telegram": bool(os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID")),
-        "x": bool(
-            os.getenv("X_API_KEY")
-            and os.getenv("X_API_SECRET")
-            and os.getenv("X_ACCESS_TOKEN")
-            and os.getenv("X_ACCESS_SECRET")
-        ),
+        "x": _has_x_oauth2() or _has_x_oauth1(),
         "bluesky": bool(os.getenv("BLUESKY_HANDLE") and os.getenv("BLUESKY_APP_PASSWORD")),
         "linkedin": bool(os.getenv("LINKEDIN_ACCESS_TOKEN") and os.getenv("LINKEDIN_AUTHOR_URN")),
         "instagram": bool(os.getenv("META_ACCESS_TOKEN") and os.getenv("META_IG_USER_ID")),
@@ -102,12 +115,83 @@ async def publish_telegram(asset: models.GrowthAsset) -> tuple[bool, Optional[st
         return False, None, f"Telegram {resp.status_code}: {resp.text[:180]}"
 
 
+async def _get_x_oauth2_bearer(client: httpx.AsyncClient, force_refresh: bool = False) -> tuple[Optional[str], Optional[str]]:
+    """
+    Resolve an X OAuth 2.0 Bearer access token, automatically refreshing & persisting
+    rotated refresh tokens in content_db.automation_state ('x_oauth2_tokens').
+    """
+    client_id = (os.getenv("X_CLIENT_ID") or "").strip()
+    client_secret = (os.getenv("X_CLIENT_SECRET") or "").strip()
+    env_access = (os.getenv("X_OAUTH2_ACCESS_TOKEN") or "").strip()
+    env_refresh = (os.getenv("X_OAUTH2_REFRESH_TOKEN") or "").strip()
+
+    now_ts = int(time.time())
+    db = SessionLocal()
+    try:
+        row = db.query(models.AutomationState).filter(models.AutomationState.key == X_OAUTH2_STATE_KEY).first()
+        state = row.value if row and isinstance(row.value, dict) else {}
+
+        # If user updated .env seed tokens, reset state cleanly
+        if state.get("seed_refresh") != env_refresh or state.get("seed_access") != env_access:
+            state = {
+                "access_token": env_access,
+                "refresh_token": env_refresh,
+                "expires_at": now_ts + 6000 if env_access else 0,
+                "seed_refresh": env_refresh,
+                "seed_access": env_access,
+            }
+
+        access_token = state.get("access_token") or ""
+        refresh_token = state.get("refresh_token") or env_refresh
+        expires_at = int(state.get("expires_at") or 0)
+
+        if not force_refresh and access_token and (expires_at == 0 or expires_at > now_ts + 60):
+            return access_token, None
+
+        if not refresh_token or not client_id:
+            if access_token and not force_refresh:
+                return access_token, None
+            return None, "missing_x_oauth2_refresh_credentials"
+
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        form_data = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+        }
+        if client_secret:
+            basic = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("utf-8")
+            headers["Authorization"] = f"Basic {basic}"
+
+        tok_resp = await client.post("https://api.x.com/2/oauth2/token", data=form_data, headers=headers)
+        if tok_resp.status_code != 200:
+            return None, f"X OAuth2 refresh {tok_resp.status_code}: {tok_resp.text[:180]}"
+
+        tok_json = tok_resp.json()
+        new_access = tok_json.get("access_token")
+        new_refresh = tok_json.get("refresh_token") or refresh_token
+        expires_in = int(tok_json.get("expires_in") or 7200)
+        new_state = {
+            "access_token": new_access,
+            "refresh_token": new_refresh,
+            "expires_at": now_ts + max(120, expires_in - 60),
+            "seed_refresh": env_refresh,
+            "seed_access": env_access,
+        }
+        if not row:
+            db.add(models.AutomationState(key=X_OAUTH2_STATE_KEY, value=new_state))
+        else:
+            row.value = new_state
+        db.commit()
+        return new_access, None
+    finally:
+        db.close()
+
+
 async def publish_x_thread(asset: models.GrowthAsset) -> tuple[bool, Optional[str], Optional[str]]:
-    ck = os.getenv("X_API_KEY")
-    cs = os.getenv("X_API_SECRET")
-    at = os.getenv("X_ACCESS_TOKEN")
-    ats = os.getenv("X_ACCESS_SECRET")
-    if not all([ck, cs, at, ats]):
+    use_oauth2 = _has_x_oauth2()
+    use_oauth1 = _has_x_oauth1()
+    if not use_oauth2 and not use_oauth1:
         return False, None, "missing_credentials:X"
 
     p = asset.payload or {}
@@ -115,10 +199,40 @@ async def publish_x_thread(asset: models.GrowthAsset) -> tuple[bool, Optional[st
     if not tweets:
         return False, None, "empty_thread"
 
-    endpoint = "https://api.twitter.com/2/tweets"
     first_id = None
     reply_to = None
     async with httpx.AsyncClient(timeout=15.0) as client:
+        if use_oauth2:
+            endpoint = "https://api.x.com/2/tweets"
+            bearer, tok_err = await _get_x_oauth2_bearer(client, force_refresh=False)
+            if not bearer:
+                return False, None, tok_err or "missing_credentials:X_OAUTH2"
+
+            for t in tweets[:5]:
+                body = {"text": str(t)[:280]}
+                if reply_to:
+                    body["reply"] = {"in_reply_to_tweet_id": reply_to}
+                resp = await client.post(endpoint, json=body, headers={"Authorization": f"Bearer {bearer}"})
+                if resp.status_code == 401:
+                    new_bearer, ref_err = await _get_x_oauth2_bearer(client, force_refresh=True)
+                    if not new_bearer:
+                        return False, first_id, ref_err or "X OAuth2 401 refresh failed"
+                    bearer = new_bearer
+                    resp = await client.post(endpoint, json=body, headers={"Authorization": f"Bearer {bearer}"})
+                if resp.status_code not in (200, 201):
+                    return False, first_id, f"X {resp.status_code}: {resp.text[:180]}"
+                tid = resp.json().get("data", {}).get("id")
+                if not first_id:
+                    first_id = tid
+                reply_to = tid
+            return True, first_id, None
+
+        # Legacy OAuth 1.0a fallback (for pre-Dec 2026 X apps)
+        ck = os.getenv("X_API_KEY")
+        cs = os.getenv("X_API_SECRET")
+        at = os.getenv("X_ACCESS_TOKEN")
+        ats = os.getenv("X_ACCESS_SECRET")
+        endpoint = "https://api.twitter.com/2/tweets"
         for t in tweets[:5]:
             body = {"text": str(t)[:280]}
             if reply_to:
@@ -131,7 +245,7 @@ async def publish_x_thread(asset: models.GrowthAsset) -> tuple[bool, Optional[st
             if not first_id:
                 first_id = tid
             reply_to = tid
-    return True, first_id, None
+        return True, first_id, None
 
 
 async def publish_bluesky(asset: models.GrowthAsset) -> tuple[bool, Optional[str], Optional[str]]:
